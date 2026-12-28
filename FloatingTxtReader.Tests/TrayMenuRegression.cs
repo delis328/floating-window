@@ -27,6 +27,8 @@ internal static class TrayMenuRegression
         check(menu.Items[^1] == menu.ExitItem && (string)menu.ExitItem.Header == "退出应用", "Exit remains last in WPF menu");
         check(menu.SettingsItem.Items.Cast<MenuItem>().Select(item => (string)item.Header).SequenceEqual(new[] { "阅读设置...", "快捷键设置..." }),
             "WPF settings submenu preserves both settings entries");
+        check((string)menu.UpdateItem.Header == "检查更新..." && menu.Items[^2] == menu.UpdateItem,
+            "Tray menu exposes update action immediately before exit");
         check(menu.ChapterButtonsItem.StaysOpenOnClick && !menu.StaysOpen, "Chapter controls stay open while outside clicks may dismiss the menu");
 
         foreach (var scale in new[] { 1d, 1.25, 1.5, 2d })

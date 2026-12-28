@@ -5,6 +5,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Point = System.Windows.Point;
 using Size = System.Windows.Size;
 
@@ -12,6 +13,7 @@ namespace FloatingTxtReader;
 
 public partial class TrayMenu : ContextMenu
 {
+    private const int PopupActivationRetryLimit = 3;
     private HwndSource? _popupSource;
     private Rect? _lastBounds;
 
@@ -20,8 +22,7 @@ public partial class TrayMenu : ContextMenu
         InitializeComponent();
         Opened += (_, _) =>
         {
-            UpdateLayout();
-            _lastBounds = new Rect(PointToScreen(new Point()), PointToScreen(new Point(ActualWidth, ActualHeight)));
+            UpdateLastBounds();
         };
         Closed += (_, _) =>
         {
@@ -36,9 +37,11 @@ public partial class TrayMenu : ContextMenu
         }), true);
         SettingsItem.SubmenuOpened += (_, _) =>
         {
-            var popup = (Popup)SettingsItem.Template.FindName("PART_Popup", SettingsItem);
+            var popup = SettingsItem.Template.FindName("PART_Popup", SettingsItem) as Popup;
+            var surface = SettingsItem.Template.FindName("SubmenuSurface", SettingsItem) as Border;
+            if (popup is null || surface is null) return;
             popup.PlacementTarget = this;
-            popup.VerticalOffset = SettingsItem.TranslatePoint(new System.Windows.Point(), this).Y - ((Border)popup.Child).Padding.Top;
+            popup.VerticalOffset = SettingsItem.TranslatePoint(new System.Windows.Point(), this).Y - surface.Padding.Top;
         };
     }
 
@@ -46,18 +49,73 @@ public partial class TrayMenu : ContextMenu
     {
         Close();
         IsOpen = true;
-        UpdateLayout();
-        _popupSource = PresentationSource.FromVisual(this) as HwndSource;
-        if (_popupSource is null || (GetForegroundWindow() != _popupSource.Handle && !SetForegroundWindow(_popupSource.Handle)))
+        ActivatePopup(0);
+    }
+
+    private void UpdateLastBounds()
+    {
+        if (!IsOpen) return;
+        if (ActualWidth <= 0 || ActualHeight <= 0)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(UpdateLastBounds));
+            return;
+        }
+
+        try
+        {
+            _lastBounds = new Rect(PointToScreen(new Point()), PointToScreen(new Point(ActualWidth, ActualHeight)));
+        }
+        catch (InvalidOperationException)
+        {
+            // The popup can be between native handle creation and visual attachment.
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(UpdateLastBounds));
+        }
+    }
+
+    private void ActivatePopup(int attempt)
+    {
+        if (!IsOpen) return;
+
+        var source = PresentationSource.FromVisual(this) as HwndSource;
+        if (source is null)
+        {
+            RetryPopupActivation(attempt);
+            return;
+        }
+
+        if (!ReferenceEquals(_popupSource, source))
+        {
+            ReleasePopupHook();
+            _popupSource = source;
+            _popupSource.AddHook(PopupMessageHook);
+        }
+
+        if (GetForegroundWindow() != source.Handle && !SetForegroundWindow(source.Handle))
+        {
+            RetryPopupActivation(attempt);
+            return;
+        }
+
+        SetFocus(source.Handle);
+        Focus();
+        Keyboard.Focus(this);
+    }
+
+    private void RetryPopupActivation(int attempt)
+    {
+        if (attempt >= PopupActivationRetryLimit)
         {
             Close();
             return;
         }
 
-        _popupSource.AddHook(PopupMessageHook);
-        SetFocus(_popupSource.Handle);
-        Focus();
-        Keyboard.Focus(this);
+        var retry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
+        retry.Tick += (_, _) =>
+        {
+            retry.Stop();
+            ActivatePopup(attempt + 1);
+        };
+        retry.Start();
     }
 
     internal void ShowSettingsWindow(Window window, bool modal = false)

@@ -171,5 +171,6 @@
         <MenuItem x:Name="ReadingSettingsItem" Header="阅读设置..." />
         <MenuItem x:Name="HotkeySettingsItem" Header="快捷键设置..." />
     </MenuItem>
+    <MenuItem x:Name="UpdateItem" Grid.Row="8" Grid.Column="2" Header="检查更新..." />
     <MenuItem x:Name="ExitItem" Grid.Row="8" Header="退出应用" />
 </ContextMenu>

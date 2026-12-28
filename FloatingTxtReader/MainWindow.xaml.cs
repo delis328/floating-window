@@ -1,8 +1,13 @@
 using System.IO;
+using System.Net.Http;
+using System.Net.Http.Json;
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -23,6 +28,9 @@ public partial class MainWindow : Window
     private static readonly Regex ChapterHeadingPattern = new(
         @"^\s*(?:(?:\u7B2C\s*)?(?:[0-9\uFF10-\uFF19]+|[\u96F6\u3007\u4E00\u4E8C\u4E09\u56DB\u4E94\u516D\u4E03\u516B\u4E5D\u5341\u767E\u5343\u4E07\u4EBF\u4E24]+)\s*\u5377\s*)?(?:\u7B2C\s*)?(?:[0-9\uFF10-\uFF19]+|[\u96F6\u3007\u4E00\u4E8C\u4E09\u56DB\u4E94\u516D\u4E03\u516B\u4E5D\u5341\u767E\u5343\u4E07\u4EBF\u4E24]+)\s*(?:\u7AE0|\u8BDD)(?=\s|$|[\uFF1A:\u3001.\uFF0E])",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Uri LatestReleaseUri = new("https://api.github.com/repos/delis328/floating-window/releases/latest");
+    private static readonly HttpClient UpdateClient = CreateUpdateClient();
+    private bool _updateInProgress;
     private readonly AppState _state;
     private readonly SettingsWriter _settingsWriter;
     private readonly DispatcherTimer _saveTimer;
@@ -97,6 +105,7 @@ public partial class MainWindow : Window
         _trayMenu.ResetPositionItem.Click += (_, _) => RunTrayAction(ResetWindowPosition);
         _trayMenu.ReadingSettingsItem.Click += (_, _) => RunTrayAction(ShowSettings);
         _trayMenu.HotkeySettingsItem.Click += (_, _) => RunTrayAction(ShowHotkeySettings);
+        _trayMenu.UpdateItem.Click += (_, _) => RunTrayAction(CheckForUpdates);
         _trayMenu.ExitItem.Click += (_, _) => RunTrayAction(ExitApplication);
         _trayMenu.PreviousChapterButton.Click += (_, _) => JumpFromTray(-1);
         _trayMenu.NextChapterButton.Click += (_, _) => JumpFromTray(1);
@@ -104,15 +113,303 @@ public partial class MainWindow : Window
         {
             if (e.Button == Forms.MouseButtons.Right)
             {
-                _trayMenu.Close();
-                BuildTrayMenu(_trayMenu);
-                _trayMenu.OpenFromTray();
+                try
+                {
+                    _trayMenu.Close();
+                    BuildTrayMenu(_trayMenu);
+                    _trayMenu.OpenFromTray();
+                }
+                catch (Exception ex)
+                {
+                    _trayMenu.Close();
+                    Debug.WriteLine($"Unable to open tray menu: {ex}");
+                }
             }
         };
         tray.DoubleClick += (_, _) => ShowSettings();
         return tray;
     }
 
+    private static HttpClient CreateUpdateClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("FloatingTxtReader-update-check");
+        return client;
+    }
+
+    private async void CheckForUpdates()
+    {
+        if (_updateInProgress) return;
+        _updateInProgress = true;
+        _trayMenu.UpdateItem.IsEnabled = false;
+        _trayMenu.UpdateItem.Header = "检查更新中...";
+        try
+        {
+            var release = await UpdateClient.GetFromJsonAsync<GitHubRelease>(LatestReleaseUri)
+                ?? throw new InvalidDataException("GitHub 返回了空的 Release 数据。");
+            if (!Version.TryParse(release.TagName.TrimStart('v', 'V'), out var latestVersion))
+                throw new InvalidDataException($"无法识别 Release 版本：{release.TagName}");
+
+            var currentVersion = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0);
+            if (latestVersion <= currentVersion)
+            {
+                System.Windows.MessageBox.Show(this, $"当前已经是最新版本 v{currentVersion.ToString(3)}。",
+                    "检查更新", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            var asset = SelectReleaseAsset(release.Assets);
+            if (asset is null)
+            {
+                var openPage = System.Windows.MessageBox.Show(this,
+                    $"发现新版本 v{latestVersion.ToString(3)}，但没有找到 Windows x64 发包，是否打开 Release 页面？",
+                    "发现新版本", MessageBoxButton.YesNo, MessageBoxImage.Information);
+                if (openPage == MessageBoxResult.Yes) OpenExternalUrl(release.HtmlUrl);
+                return;
+            }
+
+            var download = System.Windows.MessageBox.Show(this,
+                $"发现新版本 v{latestVersion.ToString(3)}。\n\n将下载：{asset.Name}\n下载完成后不会自动替换当前程序。是否继续？",
+                "发现新版本", MessageBoxButton.YesNo, MessageBoxImage.Information);
+            if (download != MessageBoxResult.Yes) return;
+
+            _trayMenu.UpdateItem.Header = "下载更新中...";
+            var path = await DownloadReleaseAsset(asset);
+            var restart = System.Windows.MessageBox.Show(this,
+                $"更新包已下载完成：\n{path}\n\n是否立即关闭当前程序、完成更新并自动重新打开？",
+                "准备更新", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (restart == MessageBoxResult.Yes)
+            {
+                RestartWithUpdate(path);
+            }
+            else
+            {
+                OpenDownloadFolder(path);
+                System.Windows.MessageBox.Show(this, "更新包已保留在下载目录，之后可以手动运行。",
+                    "下载完成", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Unable to check or download update: {ex}");
+            System.Windows.MessageBox.Show(this, $"更新失败：{ex.Message}",
+                "检查更新", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _updateInProgress = false;
+            if (!_isExiting)
+            {
+                _trayMenu.UpdateItem.IsEnabled = true;
+                _trayMenu.UpdateItem.Header = "检查更新...";
+            }
+        }
+    }
+
+    private static GitHubAsset? SelectReleaseAsset(IReadOnlyList<GitHubAsset> assets)
+    {
+        return assets.FirstOrDefault(asset => asset.Name.Equals("FloatingTxtReader-win-x64-standalone.exe", StringComparison.OrdinalIgnoreCase))
+            ?? assets.FirstOrDefault(asset => asset.Name.Equals("FloatingTxtReader-win-x64-framework-dependent.zip", StringComparison.OrdinalIgnoreCase))
+            ?? assets.FirstOrDefault(asset => asset.Name.EndsWith("-standalone.exe", StringComparison.OrdinalIgnoreCase))
+            ?? assets.FirstOrDefault(asset => asset.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static async Task<string> DownloadReleaseAsset(GitHubAsset asset)
+    {
+        if (!Uri.TryCreate(asset.BrowserDownloadUrl, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+            throw new InvalidDataException("Release 下载地址不是 HTTPS 地址。");
+
+        var downloadDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        Directory.CreateDirectory(downloadDirectory);
+        var fileName = Path.GetFileName(asset.Name);
+        if (string.IsNullOrWhiteSpace(fileName)) throw new InvalidDataException("Release 文件名无效。");
+        var path = Path.Combine(downloadDirectory, fileName);
+        for (var suffix = 1; File.Exists(path); suffix++)
+            path = Path.Combine(downloadDirectory, $"{Path.GetFileNameWithoutExtension(fileName)}-{suffix}{Path.GetExtension(fileName)}");
+
+        using var response = await UpdateClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
+        response.EnsureSuccessStatusCode();
+        await using var source = await response.Content.ReadAsStreamAsync();
+        await using var destination = File.Create(path);
+        await source.CopyToAsync(destination);
+        return path;
+    }
+
+    private void RestartWithUpdate(string packagePath)
+    {
+        var targetExe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(targetExe) ||
+            !Path.GetExtension(targetExe).Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+            Path.GetFileName(targetExe).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("当前运行方式不支持自动替换，请从已发布的 FloatingTxtReader.exe 启动后再更新。");
+        }
+
+        var targetDirectory = Path.GetDirectoryName(targetExe)!;
+        EnsureUpdateDirectoryWritable(targetDirectory);
+        if (!TrySaveFinalState()) return;
+        var scriptPath = Path.Combine(Path.GetTempPath(), $"FloatingTxtReader-update-{Guid.NewGuid():N}.ps1");
+        File.WriteAllText(scriptPath, UpdateScript, new UTF8Encoding(false));
+        var updater = new ProcessStartInfo("powershell.exe")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+        };
+        updater.ArgumentList.Add("-NoProfile");
+        updater.ArgumentList.Add("-NonInteractive");
+        updater.ArgumentList.Add("-ExecutionPolicy");
+        updater.ArgumentList.Add("Bypass");
+        updater.ArgumentList.Add("-File");
+        updater.ArgumentList.Add(scriptPath);
+        updater.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+        updater.ArgumentList.Add(packagePath);
+        updater.ArgumentList.Add(targetExe);
+        updater.ArgumentList.Add(targetDirectory);
+        updater.ArgumentList.Add(scriptPath);
+        if (Process.Start(updater) is null) throw new InvalidOperationException("无法启动更新助手。");
+        ShutdownApplication();
+    }
+
+    private static void EnsureUpdateDirectoryWritable(string targetDirectory)
+    {
+        var probe = Path.Combine(targetDirectory, $".FloatingTxtReader-update-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(probe, string.Empty);
+            File.Delete(probe);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            try { File.Delete(probe); } catch { }
+            throw new InvalidOperationException("应用目录没有写入权限，请将程序放到可写目录后再更新。", ex);
+        }
+    }
+
+    private bool TrySaveFinalState()
+    {
+        FlushPendingScroll();
+        _scrollTimer.Stop();
+        _saveTimer.Stop();
+        StopFastForward();
+        try
+        {
+            // Updating also waits for the final progress snapshot before closing.
+            _settingsWriter.SaveAsync(_state).GetAwaiter().GetResult();
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            System.Windows.MessageBox.Show(this, $"无法保存阅读进度，应用尚未退出，请稍后重试。\n{ex.Message}",
+                "保存失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+    }
+
+    private void ShutdownApplication()
+    {
+        _isExiting = true;
+        UnregisterHotkeys();
+        _trayMenu.Close();
+        _trayIcon.Visible = false;
+        _trayIcon.Dispose();
+        System.Windows.Application.Current.Shutdown();
+    }
+
+    private const string UpdateScript = """
+param(
+    [int]$ParentPid,
+    [string]$PackagePath,
+    [string]$TargetExe,
+    [string]$TargetDirectory,
+    [string]$ScriptPath
+)
+$ErrorActionPreference = 'Stop'
+
+function Copy-WithRetry([string]$Source, [string]$Destination) {
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        try {
+            Copy-Item -LiteralPath $Source -Destination $Destination -Force
+            return
+        }
+        catch {
+            if ($attempt -eq 19) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
+try {
+    $parent = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
+    if ($null -ne $parent) { Wait-Process -Id $ParentPid -Timeout 60 }
+    Start-Sleep -Milliseconds 300
+    New-Item -ItemType Directory -Path $TargetDirectory -Force | Out-Null
+
+    if ($PackagePath -match '\.zip$') {
+        $extractDirectory = Join-Path $env:TEMP ("FloatingTxtReader-update-" + [guid]::NewGuid().ToString('N'))
+        Expand-Archive -LiteralPath $PackagePath -DestinationPath $extractDirectory -Force
+        $updatedExe = Get-ChildItem -LiteralPath $extractDirectory -Filter 'FloatingTxtReader.exe' -File -Recurse | Select-Object -First 1
+        if ($null -eq $updatedExe) { throw '更新 ZIP 中没有找到 FloatingTxtReader.exe。' }
+        $sourceDirectory = $updatedExe.Directory.FullName
+        Get-ChildItem -LiteralPath $sourceDirectory -File -Recurse | ForEach-Object {
+            $relativePath = $_.FullName.Substring($sourceDirectory.Length).TrimStart('\')
+            $destination = Join-Path $TargetDirectory $relativePath
+            $destinationDirectory = Split-Path -Parent $destination
+            New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
+            Copy-WithRetry $_.FullName $destination
+        }
+        Remove-Item -LiteralPath $extractDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    else {
+        Copy-WithRetry $PackagePath $TargetExe
+    }
+
+    Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDirectory
+    Remove-Item -LiteralPath $PackagePath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $ScriptPath -Force -ErrorAction SilentlyContinue
+}
+catch {
+    $logPath = [System.IO.Path]::ChangeExtension($ScriptPath, '.log')
+    [System.IO.File]::WriteAllText($logPath, ($_ | Out-String))
+}
+""";
+
+    private static void OpenDownloadFolder(string path)
+    {
+        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"")
+        {
+            UseShellExecute = true,
+        });
+    }
+
+    private static void OpenExternalUrl(string url)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps)
+        {
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+        }
+    }
+
+    private sealed class GitHubRelease
+    {
+        [JsonPropertyName("tag_name")]
+        public string TagName { get; set; } = string.Empty;
+
+        [JsonPropertyName("html_url")]
+        public string HtmlUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("assets")]
+        public List<GitHubAsset> Assets { get; set; } = [];
+    }
+
+    private sealed class GitHubAsset
+    {
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        [JsonPropertyName("browser_download_url")]
+        public string BrowserDownloadUrl { get; set; } = string.Empty;
+    }
     private static System.Drawing.Icon LoadApplicationIcon()
     {
         try
@@ -829,29 +1126,8 @@ public partial class MainWindow : Window
 
     private void ExitApplication()
     {
-        FlushPendingScroll();
-        _scrollTimer.Stop();
-        _saveTimer.Stop();
-        StopFastForward();
-        try
-        {
-            // Only explicit exit waits for disk; normal navigation saves in the background.
-            _settingsWriter.SaveAsync(_state).GetAwaiter().GetResult();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            System.Windows.MessageBox.Show(this, $"无法保存阅读进度，应用尚未退出，请稍后重试。\n{ex.Message}",
-                "保存失败", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
-        _isExiting = true;
-        UnregisterHotkeys();
-        _trayMenu.Close();
-        _trayIcon.Visible = false;
-        _trayIcon.Dispose();
-        System.Windows.Application.Current.Shutdown();
+        if (TrySaveFinalState()) ShutdownApplication();
     }
-
     private async void SavePendingState(object? sender, EventArgs e)
     {
         _saveTimer.Stop();
